@@ -1,60 +1,730 @@
-#!/bin/bash
-# tmux-zen: Toggle centered "Zen Mode" (no-neck-pain layout) in tmux
+#!/usr/bin/env bash
+# tmux-zen: Toggle fullscreen centered "Zen Mode" for the active pane in tmux.
+#
+# Like `prefix + z`, this isolates the active pane across the full window (when
+# other panes are present, they are stashed without resizing in a hidden
+# detached session `_tmux_zen` via a placeholder swap so their layout and pane
+# positions restore cleanly). It then pads left/right with invisible,
+# input-disabled panes to center the active pane at the target width.
+#
+# Usage:
+#   tmux-zen [width]              Toggle zen mode (e.g. 120 or 60%)
+#   tmux-zen -p <pane_id> [width] Toggle zen mode for a specific pane
+#   tmux-zen -w <width>           Specify target width (overrides @zen_width)
+#
+# Configure default width via tmux option (default: 120):
+#   set -g @zen_width 120   # or "60%"
+
 set -euo pipefail
 
-# Desired width for the center pane (default: 120 or passed as first argument)
-ZEN_WIDTH="${1:-120}"
+STASH_SESSION="_tmux_zen"
+HOOK_IDX="900"
+DEFAULT_WIDTH="120"
+PAD_CMD="printf '\\033[?25l'; exec tail -f /dev/null"
+UNSET_SENTINEL="__TMUX_ZEN_UNSET__"
 
-window_id=$(tmux display-message -p "#{window_id}")
-current_pane=$(tmux display-message -p "#{pane_id}")
-window_width=$(tmux display-message -p "#{window_width}")
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+SELF="${SCRIPT_DIR}/$(basename "$0")"
+LOCK_DIR=""
 
-# Check if Zen Mode is currently active in this window
-is_zen=$(tmux show-option -w -v -t "$window_id" @zen_mode 2>/dev/null || echo "0")
-
-if [ "$is_zen" = "1" ]; then
-    # Toggle OFF: Kill left and right padding panes
-    left_pane=$(tmux show-option -w -v -t "$window_id" @zen_left 2>/dev/null || true)
-    right_pane=$(tmux show-option -w -v -t "$window_id" @zen_right 2>/dev/null || true)
-    main_pane=$(tmux show-option -w -v -t "$window_id" @zen_main 2>/dev/null || true)
-
-    [ -n "$left_pane" ] && tmux kill-pane -t "$left_pane" 2>/dev/null || true
-    [ -n "$right_pane" ] && tmux kill-pane -t "$right_pane" 2>/dev/null || true
-
-    tmux set-option -w -u -t "$window_id" @zen_mode 2>/dev/null || true
-    tmux set-option -w -u -t "$window_id" @zen_left 2>/dev/null || true
-    tmux set-option -w -u -t "$window_id" @zen_right 2>/dev/null || true
-    tmux set-option -w -u -t "$window_id" @zen_main 2>/dev/null || true
-
-    if [ -n "$main_pane" ]; then
-        tmux select-pane -t "$main_pane" 2>/dev/null || true
+release_lock() {
+    if [ -n "$LOCK_DIR" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        LOCK_DIR=""
     fi
-else
-    # Toggle ON: Check if there is enough window width
-    min_width=$((ZEN_WIDTH + 10))
+}
+
+acquire_lock() {
+    local server_pid lock_path i owner
+    server_pid=$(tmux display-message -p '#{pid}' 2>/dev/null || true)
+    [ -n "$server_pid" ] || exit 0
+    lock_path="${TMPDIR:-/tmp}/tmux-zen-${server_pid}.lock"
+
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if mkdir "$lock_path" 2>/dev/null; then
+            LOCK_DIR="$lock_path"
+            printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+            trap release_lock EXIT HUP INT TERM
+            return 0
+        fi
+        owner=$(cat "$lock_path/pid" 2>/dev/null || true)
+        if [ -n "$owner" ]; then
+            if ! kill -0 "$owner" 2>/dev/null; then
+                rm -rf "$lock_path" 2>/dev/null || true
+                continue
+            fi
+        elif [ "$i" -ge 10 ]; then
+            # Stale lock directory whose owner never wrote a pid
+            rm -rf "$lock_path" 2>/dev/null || true
+            continue
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    exit 0
+}
+
+win_exists() {
+    local win="$1"
+    [ -n "$win" ] || return 1
+    tmux list-windows -a -F '#{window_id}' 2>/dev/null | grep -Fxq "$win"
+}
+
+pane_exists() {
+    local pane="$1"
+    [ -n "$pane" ] || return 1
+    tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -Fxq "$pane"
+}
+
+pane_in_win() {
+    local pane="$1" win="$2"
+    [ -n "$pane" ] && [ -n "$win" ] || return 1
+    tmux list-panes -t "$win" -F '#{pane_id}' 2>/dev/null | grep -Fxq "$pane"
+}
+
+session_exists() {
+    local sess="$1"
+    [ -n "$sess" ] || return 1
+    tmux list-sessions -F '#{session_id}' 2>/dev/null | grep -Fxq "$sess"
+}
+
+get_win_opt() {
+    local win="$1" opt="$2"
+    tmux show-option -w -v -t "$win" "$opt" 2>/dev/null || true
+}
+
+save_win_opt() {
+    local win="$1" opt="$2" key="$3" raw val
+    raw=$(tmux show-option -w -t "$win" "$opt" 2>/dev/null || true)
+    if [ -z "$raw" ]; then
+        tmux set-option -w -t "$win" "$key" "$UNSET_SENTINEL" 2>/dev/null || true
+    else
+        val=$(tmux show-option -w -v -t "$win" "$opt" 2>/dev/null || true)
+        tmux set-option -w -t "$win" "$key" "$val" 2>/dev/null || true
+    fi
+}
+
+restore_win_opt() {
+    local win="$1" opt="$2" key="$3" raw val
+    raw=$(tmux show-option -w -t "$win" "$key" 2>/dev/null || true)
+    if [ -n "$raw" ]; then
+        val=$(tmux show-option -w -v -t "$win" "$key" 2>/dev/null || true)
+        if [ "$val" = "$UNSET_SENTINEL" ]; then
+            tmux set-option -w -u -t "$win" "$opt" 2>/dev/null || true
+        else
+            tmux set-option -w -t "$win" "$opt" "$val" 2>/dev/null || true
+        fi
+        tmux set-option -w -u -t "$win" "$key" 2>/dev/null || true
+    fi
+}
+
+format_zen_status() {
+    local fmt="$1"
+    case "$fmt" in
+        *"[Z]"*)
+            printf '%s' "$fmt"
+            ;;
+        *"#W"*)
+            printf '%s#W[Z]%s' "${fmt%%#W*}" "${fmt#*#W}"
+            ;;
+        *)
+            printf '%s[Z]' "$fmt"
+            ;;
+    esac
+}
+
+get_effective_win_opt() {
+    local win="$1" opt="$2" fallback="$3" raw val
+    raw=$(tmux show-option -w -t "$win" "$opt" 2>/dev/null || true)
+    if [ -n "$raw" ]; then
+        tmux show-option -w -v -t "$win" "$opt" 2>/dev/null || printf '%s' "$fallback"
+        return 0
+    fi
+    raw=$(tmux show-option -g -w "$opt" 2>/dev/null || true)
+    if [ -n "$raw" ]; then
+        val=$(tmux show-option -g -w -v "$opt" 2>/dev/null || true)
+        printf '%s' "$val"
+        return 0
+    fi
+    printf '%s' "$fallback"
+}
+
+apply_zen_style() {
+    local win="$1" fmt cur_fmt
+    save_win_opt "$win" pane-border-lines @zen_orig_border_lines
+    save_win_opt "$win" pane-border-style @zen_orig_border_style
+    save_win_opt "$win" pane-active-border-style @zen_orig_active_border_style
+    save_win_opt "$win" pane-border-indicators @zen_orig_border_indicators
+    save_win_opt "$win" window-status-format @zen_orig_status_fmt
+    save_win_opt "$win" window-status-current-format @zen_orig_status_cur_fmt
+
+    fmt=$(get_effective_win_opt "$win" window-status-format '#I:#W#{?window_flags,#{window_flags}, }')
+    cur_fmt=$(get_effective_win_opt "$win" window-status-current-format '#I:#W#{?window_flags,#{window_flags}, }')
+
+    tmux set-option -w -t "$win" pane-border-lines spaces 2>/dev/null || true
+    tmux set-option -w -t "$win" pane-border-style "fg=default,bg=default" 2>/dev/null || true
+    tmux set-option -w -t "$win" pane-active-border-style "fg=default,bg=default" 2>/dev/null || true
+    tmux set-option -w -t "$win" pane-border-indicators off 2>/dev/null || true
+    tmux set-option -w -t "$win" window-status-format "$(format_zen_status "$fmt")" 2>/dev/null || true
+    tmux set-option -w -t "$win" window-status-current-format "$(format_zen_status "$cur_fmt")" 2>/dev/null || true
+}
+
+restore_zen_style() {
+    local win="$1"
+    restore_win_opt "$win" pane-border-lines @zen_orig_border_lines
+    restore_win_opt "$win" pane-border-style @zen_orig_border_style
+    restore_win_opt "$win" pane-active-border-style @zen_orig_active_border_style
+    restore_win_opt "$win" pane-border-indicators @zen_orig_border_indicators
+    restore_win_opt "$win" window-status-format @zen_orig_status_fmt
+    restore_win_opt "$win" window-status-current-format @zen_orig_status_cur_fmt
+}
+
+clear_zen_opts() {
+    local win="$1"
+    tmux \
+        set-option -w -uq -t "$win" @zen_mode \; \
+        set-option -w -uq -t "$win" @zen_left \; \
+        set-option -w -uq -t "$win" @zen_right \; \
+        set-option -w -uq -t "$win" @zen_main \; \
+        set-option -w -uq -t "$win" @zen_width_spec \; \
+        set-option -w -uq -t "$win" @zen_origin_window \; \
+        set-option -w -uq -t "$win" @zen_origin_session \; \
+        set-option -w -uq -t "$win" @zen_partner_window \; \
+        set-option -w -uq -t "$win" @zen_placeholder_pane \; \
+        set-option -w -uq -t "$win" @zen_saved_layout 2>/dev/null || true
+}
+
+resolve_width() {
+    local spec="$1" win_width="$2" pct
+    case "$spec" in
+        *%)
+            pct="${spec%\%}"
+            case "$pct" in
+                ''|*[!0-9]*)
+                    tmux display-message "tmux-zen: invalid width '${spec}'"
+                    return 1
+                    ;;
+            esac
+            if [ "$pct" -lt 10 ] || [ "$pct" -gt 99 ]; then
+                tmux display-message "tmux-zen: percentage width must be 10%-99% (got '${spec}')"
+                return 1
+            fi
+            echo $(( win_width * pct / 100 ))
+            ;;
+        *)
+            case "$spec" in
+                ''|*[!0-9]*)
+                    tmux display-message "tmux-zen: invalid width '${spec}'"
+                    return 1
+                    ;;
+            esac
+            if [ "$spec" -lt 20 ]; then
+                tmux display-message "tmux-zen: width must be at least 20 cols (got '${spec}')"
+                return 1
+            fi
+            echo "$spec"
+            ;;
+    esac
+}
+
+install_hooks() {
+    local self_sh
+    self_sh=$(printf '%s' "$SELF" | sed "s/'/'\\\\''/g")
+
+    tmux \
+        set-hook -g "after-select-pane[${HOOK_IDX}]" \
+            'if-shell -F "#{@zen_pad}" "run-shell -b \"tmux select-pane -t '\''#{@zen_main}'\'' 2>/dev/null || true\""' \; \
+        set-hook -g "window-resized[${HOOK_IDX}]" \
+            "run-shell -b \"'${self_sh}' --resize\"" \; \
+        set-hook -g "pane-exited[${HOOK_IDX}]" \
+            "run-shell -b \"'${self_sh}' --cleanup\"" \; \
+        set-hook -g "after-kill-pane[${HOOK_IDX}]" \
+            "run-shell -b \"'${self_sh}' --cleanup\"" \; \
+        set-hook -g "window-unlinked[${HOOK_IDX}]" \
+            "run-shell -b \"'${self_sh}' --cleanup\"" \; \
+        set-hook -g "session-closed[${HOOK_IDX}]" \
+            "run-shell -b \"'${self_sh}' --cleanup\"" 2>/dev/null || true
+}
+
+maybe_remove_hooks() {
+    local active_zen
+    active_zen=$(tmux list-windows -a -F '#{@zen_mode}' 2>/dev/null | grep -Fx '1' || true)
+    if [ -n "$active_zen" ]; then
+        return 0
+    fi
+    if tmux has-session -t "=${STASH_SESSION}" 2>/dev/null; then
+        return 0
+    fi
+    tmux \
+        set-hook -gu "after-select-pane[${HOOK_IDX}]" \; \
+        set-hook -gu "window-resized[${HOOK_IDX}]" \; \
+        set-hook -gu "pane-exited[${HOOK_IDX}]" \; \
+        set-hook -gu "after-kill-pane[${HOOK_IDX}]" \; \
+        set-hook -gu "window-unlinked[${HOOK_IDX}]" \; \
+        set-hook -gu "session-closed[${HOOK_IDX}]" 2>/dev/null || true
+}
+
+exit_zen() {
+    local zen_win="$1" caller_client="${2:-}"
+    local left_pane right_pane main_pane origin_win origin_session
+    local placeholder_pane saved_layout zen_session target_session
+    local was_active zoomed extra_panes p
+
+    left_pane=$(get_win_opt "$zen_win" @zen_left)
+    right_pane=$(get_win_opt "$zen_win" @zen_right)
+    main_pane=$(get_win_opt "$zen_win" @zen_main)
+    origin_win=$(get_win_opt "$zen_win" @zen_origin_window)
+    origin_session=$(get_win_opt "$zen_win" @zen_origin_session)
+    placeholder_pane=$(get_win_opt "$zen_win" @zen_placeholder_pane)
+    saved_layout=$(get_win_opt "$zen_win" @zen_saved_layout)
+
+    # Clear active flags first so hooks triggered by pane/window removal don't re-enter
+    tmux set-option -w -u -t "$zen_win" @zen_mode 2>/dev/null || true
+    if [ -n "$origin_win" ]; then
+        tmux set-option -w -u -t "$origin_win" @zen_partner_window 2>/dev/null || true
+    fi
+
+    zen_session=""
+    was_active="0"
+    if win_exists "$zen_win"; then
+        zen_session=$(tmux display-message -p -t "$zen_win" '#{session_id}' 2>/dev/null || true)
+        was_active=$(tmux display-message -p -t "$zen_win" '#{window_active}' 2>/dev/null || echo "0")
+        zoomed=$(tmux display-message -p -t "$zen_win" '#{window_zoomed_flag}' 2>/dev/null || echo "0")
+        if [ "$zoomed" = "1" ]; then
+            tmux resize-pane -Z -t "$zen_win" 2>/dev/null || true
+        fi
+    fi
+
+    if win_exists "$origin_win"; then
+        target_session="$zen_session"
+        if ! session_exists "$target_session"; then
+            target_session="$origin_session"
+        fi
+
+        if ! session_exists "$target_session"; then
+            tmux kill-window -t "$origin_win" 2>/dev/null || true
+            win_exists "$zen_win" && tmux kill-window -t "$zen_win" 2>/dev/null || true
+            maybe_remove_hooks
+            return 0
+        fi
+
+        if win_exists "$zen_win"; then
+            # Preserve any extra panes the user manually split while in zen mode
+            extra_panes=""
+            while IFS= read -r p; do
+                [ -n "$p" ] || continue
+                if [ "$p" != "$left_pane" ] && [ "$p" != "$right_pane" ] && \
+                   [ "$p" != "$main_pane" ] && [ "$p" != "$placeholder_pane" ]; then
+                    extra_panes="${extra_panes}${p}"$'\n'
+                fi
+            done <<EOF
+$(tmux list-panes -t "$zen_win" -F '#{pane_id}' 2>/dev/null || true)
+EOF
+
+            # Move stashed origin window back into the exact slot of zen_win
+            tmux move-window -d -s "$origin_win" -t "${target_session}:" 2>/dev/null || true
+            tmux swap-window -d -s "$origin_win" -t "$zen_win" 2>/dev/null || true
+
+            if pane_exists "$main_pane"; then
+                if pane_in_win "$placeholder_pane" "$origin_win"; then
+                    tmux swap-pane -d -s "$main_pane" -t "$placeholder_pane" 2>/dev/null || true
+                else
+                    tmux join-pane -d -s "$main_pane" -t "$origin_win" 2>/dev/null || true
+                    if [ -n "$saved_layout" ]; then
+                        tmux select-layout -t "$origin_win" "$saved_layout" 2>/dev/null || true
+                    fi
+                fi
+            elif pane_in_win "$placeholder_pane" "$origin_win"; then
+                tmux kill-pane -t "$placeholder_pane" 2>/dev/null || true
+            fi
+
+            if [ -n "$extra_panes" ] && win_exists "$origin_win"; then
+                while IFS= read -r p; do
+                    [ -n "$p" ] || continue
+                    if pane_exists "$p"; then
+                        tmux join-pane -d -s "$p" -t "$origin_win" 2>/dev/null || true
+                    fi
+                done <<EOF
+$extra_panes
+EOF
+            fi
+
+            if win_exists "$origin_win"; then
+                clear_zen_opts "$origin_win"
+                if [ "$was_active" = "1" ]; then
+                    tmux select-window -t "$origin_win" 2>/dev/null || true
+                fi
+                if pane_in_win "$main_pane" "$origin_win"; then
+                    tmux select-pane -t "$main_pane" 2>/dev/null || true
+                fi
+            fi
+
+            # Destroy zen_win along with its padding panes and swapped placeholder
+            if win_exists "$zen_win"; then
+                tmux kill-window -t "$zen_win" 2>/dev/null || true
+            fi
+        else
+            tmux move-window -d -s "$origin_win" -t "${target_session}:" 2>/dev/null || true
+            if pane_in_win "$placeholder_pane" "$origin_win"; then
+                tmux kill-pane -t "$placeholder_pane" 2>/dev/null || true
+            fi
+            if win_exists "$origin_win"; then
+                clear_zen_opts "$origin_win"
+            fi
+        fi
+
+        if [ -n "$caller_client" ] && win_exists "$origin_win"; then
+            tmux switch-client -c "$caller_client" -t "$origin_win" 2>/dev/null || true
+        fi
+    else
+        # Single-pane zen window (or all stashed sibling panes already exited)
+        if win_exists "$zen_win"; then
+            [ -n "$left_pane" ] && tmux kill-pane -t "$left_pane" 2>/dev/null || true
+            [ -n "$right_pane" ] && tmux kill-pane -t "$right_pane" 2>/dev/null || true
+            if win_exists "$zen_win"; then
+                restore_zen_style "$zen_win"
+                clear_zen_opts "$zen_win"
+                if pane_in_win "$main_pane" "$zen_win"; then
+                    tmux select-pane -t "$main_pane" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+
+    maybe_remove_hooks
+}
+
+enter_zen() {
+    local target_pane="$1" width_arg="${2:-}" caller_client="${3:-}"
+    local session_id window_id window_width window_height window_panes zoomed session_name
+    local partner spec target_width min_width avail pad_total pad_left pad_right
+    local saved_layout orig_name orig_auto_rename orig_win_size zen_win tmp_pane created_stash stash_seed
+    local left_pane right_pane
+
+    read -r session_id window_id window_width window_height window_panes zoomed <<EOF
+$(tmux display-message -p -t "$target_pane" '#{session_id} #{window_id} #{window_width} #{window_height} #{window_panes} #{window_zoomed_flag}' 2>/dev/null || true)
+EOF
+    [ -n "$window_id" ] || exit 0
+    session_name=$(tmux display-message -p -t "$target_pane" '#{session_name}' 2>/dev/null || true)
+
+    # Toggle off if already in a zen window
+    if [ "$(get_win_opt "$window_id" @zen_mode)" = "1" ]; then
+        exit_zen "$window_id"
+        return 0
+    fi
+
+    # Toggle off if invoked from a stashed origin window
+    partner=$(get_win_opt "$window_id" @zen_partner_window)
+    if [ -n "$partner" ] && win_exists "$partner"; then
+        exit_zen "$partner" "$caller_client"
+        return 0
+    fi
+
+    if [ "$session_name" = "$STASH_SESSION" ]; then
+        tmux display-message "tmux-zen: cannot enable Zen Mode inside stash session"
+        return 0
+    fi
+
+    spec="$width_arg"
+    if [ -z "$spec" ]; then
+        spec=$(tmux show-option -w -v -t "$window_id" @zen_width 2>/dev/null || true)
+    fi
+    if [ -z "$spec" ]; then
+        spec=$(tmux show-option -g -v @zen_width 2>/dev/null || true)
+    fi
+    if [ -z "$spec" ]; then
+        spec="$DEFAULT_WIDTH"
+    fi
+
+    target_width=$(resolve_width "$spec" "$window_width") || return 0
+    min_width=$((target_width + 10))
     if [ "$window_width" -le "$min_width" ]; then
-        tmux display-message "Window width (${window_width} cols) too narrow for Zen Mode (${ZEN_WIDTH} cols)"
-        exit 0
+        if [ "$window_panes" -gt 1 ]; then
+            if [ "$zoomed" != "1" ]; then
+                tmux resize-pane -Z -t "$target_pane"
+                tmux display-message "Window (${window_width} cols) too narrow to center (${target_width} cols); zoomed full screen"
+            else
+                tmux display-message "Window (${window_width} cols) too narrow to center (${target_width} cols); already full screen"
+            fi
+        else
+            tmux display-message "Window (${window_width} cols) too narrow for Zen Mode (${target_width} cols)"
+        fi
+        return 0
     fi
 
-    pad_width=$(( (window_width - ZEN_WIDTH) / 2 ))
+    # Unzoom first so we record the real multi-pane layout and swap cleanly
+    if [ "$zoomed" = "1" ]; then
+        tmux resize-pane -Z -t "$target_pane"
+    fi
 
-    # Split left padding pane (before current pane, horizontally)
-    left_pane=$(tmux split-window -d -h -b -l "$pad_width" -t "$current_pane" -P -F "#{pane_id}" "tail -f /dev/null")
+    if [ "$window_panes" -gt 1 ]; then
+        saved_layout=$(tmux display-message -p -t "$window_id" '#{window_layout}')
+        orig_name=$(tmux display-message -p -t "$window_id" '#{window_name}')
+        orig_auto_rename=$(get_effective_win_opt "$window_id" automatic-rename "on")
+        orig_win_size=$(get_effective_win_opt "$window_id" window-size "latest")
 
-    # Split right padding pane (after current pane, horizontally)
-    right_pane=$(tmux split-window -d -h -l "$pad_width" -t "$current_pane" -P -F "#{pane_id}" "tail -f /dev/null")
+        # Create a new detached window in the same session with a placeholder pane
+        read -r zen_win tmp_pane <<EOF
+$(tmux new-window -d -t "${session_id}:" -c / -P -F '#{window_id} #{pane_id}' "$PAD_CMD")
+EOF
+        tmux select-pane -t "$tmp_pane" -d 2>/dev/null || true
+        tmux set-option -p -t "$tmp_pane" @zen_placeholder 1
 
-    # Disable input on side panes
-    tmux select-pane -t "$left_pane" -d -T "zen-left" 2>/dev/null || true
-    tmux select-pane -t "$right_pane" -d -T "zen-right" 2>/dev/null || true
+        if [ "$orig_auto_rename" = "off" ]; then
+            tmux rename-window -t "$zen_win" "$orig_name"
+            tmux set-option -w -t "$zen_win" automatic-rename off
+        fi
+        if [ "$orig_win_size" = "manual" ]; then
+            tmux resize-window -t "$zen_win" -x "$window_width" -y "$window_height" 2>/dev/null || true
+        fi
 
-    # Record state in window options
-    tmux set-option -w -t "$window_id" @zen_mode 1
-    tmux set-option -w -t "$window_id" @zen_left "$left_pane"
-    tmux set-option -w -t "$window_id" @zen_right "$right_pane"
-    tmux set-option -w -t "$window_id" @zen_main "$current_pane"
+        # Swap target_pane into zen_win and tmp_pane into its exact cell (no SIGWINCH to siblings)
+        tmux swap-pane -d -s "$target_pane" -t "$tmp_pane"
 
-    # Ensure main pane remains focused
-    tmux select-pane -t "$current_pane"
-fi
+        # Place zen_win at the origin window's index slot and focus it
+        tmux swap-window -d -s "$zen_win" -t "$window_id"
+        tmux select-window -t "$zen_win"
+
+        # Move origin window into the hidden detached stash session
+        created_stash=0
+        stash_seed=""
+        if ! tmux has-session -t "=${STASH_SESSION}" 2>/dev/null; then
+            stash_seed=$(tmux new-session -d -s "$STASH_SESSION" -c / -P -F '#{window_id}' "$PAD_CMD")
+            created_stash=1
+        fi
+        tmux move-window -d -s "$window_id" -t "=${STASH_SESSION}:"
+        if [ "$created_stash" -eq 1 ] && [ -n "$stash_seed" ]; then
+            tmux kill-window -t "$stash_seed" 2>/dev/null || true
+        fi
+
+        tmux set-option -w -t "$window_id" @zen_partner_window "$zen_win"
+        tmux set-option -w -t "$window_id" @zen_origin_session "$session_id"
+        tmux set-option -w -t "$window_id" @zen_placeholder_pane "$tmp_pane"
+        tmux set-option -w -t "$window_id" @zen_saved_layout "$saved_layout"
+
+        tmux set-option -w -t "$zen_win" @zen_origin_window "$window_id"
+        tmux set-option -w -t "$zen_win" @zen_origin_session "$session_id"
+        tmux set-option -w -t "$zen_win" @zen_placeholder_pane "$tmp_pane"
+        tmux set-option -w -t "$zen_win" @zen_saved_layout "$saved_layout"
+
+        # Refresh width after placing zen_win in the active session
+        window_width=$(tmux display-message -p -t "$zen_win" '#{window_width}')
+        target_width=$(resolve_width "$spec" "$window_width") || target_width="$DEFAULT_WIDTH"
+    else
+        zen_win="$window_id"
+    fi
+
+    # Subtract 2 columns for the two vertical pane borders
+    avail=$((window_width - 2))
+    pad_total=$((avail - target_width))
+    if [ "$pad_total" -lt 2 ]; then
+        pad_left=1
+        pad_right=1
+    else
+        pad_left=$((pad_total / 2))
+        pad_right=$((pad_total - pad_left))
+    fi
+
+    left_pane=$(tmux split-window -d -h -b -l "$pad_left" -t "$target_pane" -c / -P -F '#{pane_id}' "$PAD_CMD" 2>/dev/null || true)
+    right_pane=$(tmux split-window -d -h -l "$pad_right" -t "$target_pane" -c / -P -F '#{pane_id}' "$PAD_CMD" 2>/dev/null || true)
+    if [ -z "$left_pane" ] || [ -z "$right_pane" ]; then
+        [ -n "$left_pane" ] && tmux set-option -w -t "$zen_win" @zen_left "$left_pane"
+        [ -n "$right_pane" ] && tmux set-option -w -t "$zen_win" @zen_right "$right_pane"
+        tmux set-option -w -t "$zen_win" @zen_main "$target_pane"
+        exit_zen "$zen_win"
+        tmux display-message "tmux-zen: failed to create padding panes"
+        return 1
+    fi
+
+    tmux select-pane -t "$left_pane" -d 2>/dev/null || true
+    tmux select-pane -t "$right_pane" -d 2>/dev/null || true
+    tmux set-option -p -t "$left_pane" @zen_pad 1
+    tmux set-option -p -t "$right_pane" @zen_pad 1
+
+    apply_zen_style "$zen_win"
+
+    tmux set-option -w -t "$zen_win" @zen_mode 1
+    tmux set-option -w -t "$zen_win" @zen_left "$left_pane"
+    tmux set-option -w -t "$zen_win" @zen_right "$right_pane"
+    tmux set-option -w -t "$zen_win" @zen_main "$target_pane"
+    tmux set-option -w -t "$zen_win" @zen_width_spec "$spec"
+
+    install_hooks
+    tmux select-pane -t "$target_pane"
+}
+
+resize_zen() {
+    local win mode zoomed window_panes window_width
+    local left_pane right_pane main_pane spec target_width avail pad_total pad_left pad_right
+    local cur_left cur_right
+
+    while IFS= read -r win; do
+        [ -n "$win" ] || continue
+        read -r mode zoomed window_panes window_width <<EOF
+$(tmux display-message -p -t "$win" '#{@zen_mode} #{window_zoomed_flag} #{window_panes} #{window_width}' 2>/dev/null || true)
+EOF
+        [ "$mode" = "1" ] || continue
+        [ "$zoomed" != "1" ] || continue
+        [ "$window_panes" = "3" ] || continue
+
+        left_pane=$(get_win_opt "$win" @zen_left)
+        right_pane=$(get_win_opt "$win" @zen_right)
+        main_pane=$(get_win_opt "$win" @zen_main)
+        spec=$(get_win_opt "$win" @zen_width_spec)
+        [ -n "$spec" ] || spec="$DEFAULT_WIDTH"
+
+        pane_in_win "$left_pane" "$win" || continue
+        pane_in_win "$right_pane" "$win" || continue
+        pane_in_win "$main_pane" "$win" || continue
+
+        target_width=$(resolve_width "$spec" "$window_width" 2>/dev/null || true)
+        [ -n "$target_width" ] || continue
+
+        avail=$((window_width - 2))
+        pad_total=$((avail - target_width))
+        if [ "$pad_total" -lt 2 ]; then
+            pad_left=1
+            pad_right=1
+        else
+            pad_left=$((pad_total / 2))
+            pad_right=$((pad_total - pad_left))
+        fi
+
+        cur_left=$(tmux display-message -p -t "$left_pane" '#{pane_width}' 2>/dev/null || continue)
+        cur_right=$(tmux display-message -p -t "$right_pane" '#{pane_width}' 2>/dev/null || continue)
+        if [ "$cur_left" = "$pad_left" ] && [ "$cur_right" = "$pad_right" ]; then
+            continue
+        fi
+
+        # Shrink before growing so the center pane yields/claims space cleanly
+        if [ "$pad_left" -lt "$cur_left" ]; then
+            tmux resize-pane -t "$left_pane" -x "$pad_left" 2>/dev/null || true
+        fi
+        if [ "$pad_right" -lt "$cur_right" ]; then
+            tmux resize-pane -t "$right_pane" -x "$pad_right" 2>/dev/null || true
+        fi
+        if [ "$pad_left" -gt "$cur_left" ]; then
+            tmux resize-pane -t "$left_pane" -x "$pad_left" 2>/dev/null || true
+        fi
+        if [ "$pad_right" -gt "$cur_right" ]; then
+            tmux resize-pane -t "$right_pane" -x "$pad_right" 2>/dev/null || true
+        fi
+    done <<EOF
+$(tmux list-windows -a -F '#{?@zen_mode,#{window_id},}' 2>/dev/null || true)
+EOF
+}
+
+cleanup_zen() {
+    local win left_pane right_pane main_pane partner origin_session placeholder_pane pane_count
+
+    # 1. Exit zen mode if the main pane or either padding pane disappeared
+    while IFS= read -r win; do
+        [ -n "$win" ] || continue
+        win_exists "$win" || continue
+        [ "$(get_win_opt "$win" @zen_mode)" = "1" ] || continue
+        left_pane=$(get_win_opt "$win" @zen_left)
+        right_pane=$(get_win_opt "$win" @zen_right)
+        main_pane=$(get_win_opt "$win" @zen_main)
+        if ! pane_in_win "$main_pane" "$win" || \
+           ! pane_in_win "$left_pane" "$win" || \
+           ! pane_in_win "$right_pane" "$win"; then
+            exit_zen "$win"
+        fi
+    done <<EOF
+$(tmux list-windows -a -F '#{?@zen_mode,#{window_id},}' 2>/dev/null || true)
+EOF
+
+    # 2. Reconcile any orphaned or empty-of-siblings windows in the stash session
+    if tmux has-session -t "=${STASH_SESSION}" 2>/dev/null; then
+        while IFS= read -r win; do
+            [ -n "$win" ] || continue
+            win_exists "$win" || continue
+            partner=$(get_win_opt "$win" @zen_partner_window)
+            origin_session=$(get_win_opt "$win" @zen_origin_session)
+            placeholder_pane=$(get_win_opt "$win" @zen_placeholder_pane)
+
+            if [ -z "$partner" ] || ! win_exists "$partner" || [ "$(get_win_opt "$partner" @zen_mode)" != "1" ]; then
+                if session_exists "$origin_session"; then
+                    tmux move-window -d -s "$win" -t "${origin_session}:" 2>/dev/null || true
+                    if pane_in_win "$placeholder_pane" "$win"; then
+                        tmux kill-pane -t "$placeholder_pane" 2>/dev/null || true
+                    fi
+                    win_exists "$win" && clear_zen_opts "$win"
+                else
+                    tmux kill-window -t "$win" 2>/dev/null || true
+                fi
+            else
+                pane_count=$(tmux display-message -p -t "$win" '#{window_panes}' 2>/dev/null || echo "0")
+                if [ "$pane_count" = "1" ] && pane_in_win "$placeholder_pane" "$win"; then
+                    tmux set-option -w -u -t "$partner" @zen_origin_window 2>/dev/null || true
+                    tmux set-option -w -u -t "$partner" @zen_placeholder_pane 2>/dev/null || true
+                    tmux kill-window -t "$win" 2>/dev/null || true
+                fi
+            fi
+        done <<EOF
+$(tmux list-windows -t "=${STASH_SESSION}" -F '#{window_id}' 2>/dev/null || true)
+EOF
+    fi
+
+    maybe_remove_hooks
+}
+
+main() {
+    local mode="toggle" target_pane="" width_arg="" caller_client=""
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --resize)
+                mode="resize"
+                shift
+                ;;
+            --cleanup)
+                mode="cleanup"
+                shift
+                ;;
+            -p|--pane)
+                target_pane="${2:-}"
+                shift 2
+                ;;
+            -c|--client)
+                caller_client="${2:-}"
+                shift 2
+                ;;
+            -w|--width)
+                width_arg="${2:-}"
+                shift 2
+                ;;
+            -h|--help)
+                sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+                exit 0
+                ;;
+            *)
+                if [ -z "$width_arg" ]; then
+                    width_arg="$1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    acquire_lock
+
+    case "$mode" in
+        resize)
+            resize_zen
+            ;;
+        cleanup)
+            cleanup_zen
+            ;;
+        toggle)
+            if [ -z "$target_pane" ]; then
+                target_pane=$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)
+            fi
+            [ -n "$target_pane" ] || exit 0
+            enter_zen "$target_pane" "$width_arg" "$caller_client"
+            ;;
+    esac
+}
+
+main "$@"
